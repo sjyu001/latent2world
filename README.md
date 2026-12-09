@@ -9,75 +9,92 @@ When it is uncertain, a small judge scores all of them at once and the best one 
 
 [![arXiv](https://img.shields.io/badge/arXiv-2610.14228-B31B1B?logo=arxiv&logoColor=white)](https://arxiv.org/abs/2610.14228)
 
-[🧠 Model](#-model) · [🔥 Training](#-training) · [⚡ Inference](#-inference) · [📊 Offline](#-offline-evaluation) · [📱 Online](#-online-evaluation) · [📚 Citation](#-citation) · [📬 Contact](#-contact)
+[🔧 Setup](#-0-setup) · [📦 Datasets](#-1-datasets) · [🔥 Training](#-2-training) · [📊 Offline](#-3-offline-evaluation) · [📱 Online](#-4-online-evaluation) · [🧩 Python API](#-python-api) · [📚 Citation](#-citation) · [📬 Contact](#-contact)
 
 </div>
 
 ---
 
-🛠️ Install
+Run the steps in order, every command from the repository root.
+
+## 🔧 0. Setup
 
 ```bash
+git clone https://github.com/sjyu001/latent2world.git
+cd latent2world
 pip install -r requirements.txt
 ```
 
-## 🧠 Model
-
-```python
-from latent2world.model import LatentWorldActionModel
-
-model = LatentWorldActionModel.from_pretrained(lora_r=16, with_transition_head=True)
-inputs = model.prepare(screenshot, goal, candidate_texts, history)
-h_t, action_logits = model(inputs, num_candidates=3)      # Eq. 1, 2
-z_hat = model.predict_next_latent(h_t)                    # Eq. 3, training only
-```
-
-| part | what it is |
-|---|---|
-| **input** | current screenshot, one blank placeholder image per candidate, scoring prompt (goal, last 6 own actions, K candidates) |
-| **`h_t`** | last-layer hidden state at the final prompt token |
-| **latent action head** | LM output layer restricted to the index tokens `"0".."K-1"`; no extra parameters |
-| **transition head** | one linear layer 4096 → 4096 on `h_t`; training only |
-| **target encoder** | original Qwen3-VL-8B, mean-pooled last-layer states of a screenshot; frozen |
-
-## 🔥 Training
-
-```
-permute the candidates, move the target index with them
-h_t, logits  = model(screenshot, goal, history, candidates)
-L_action     = CE(logits, target)                                           Eq. 2
-L_transition = InfoNCE(TransitionHead(h_t); + z_next; - {z_now} and bank)   Eq. 4
-L            = L_action + lambda * L_transition                             Eq. 5
-push (z_next, z_now) into the FIFO bank
-```
+## 📦 1. Datasets
 
 ```bash
-python train/train.py                                                  # paper configuration -> checkpoints/latent2world
-python train/train.py --transition cosine --out checkpoints/cosine     # ablation: cosine | none
-python train/train.py --dry-run                                        # CPU: row counts only
+# AndroidControl: TFRecords and split files
+mkdir -p data/AndroidControl
+gsutil -m cp "gs://gresearch/android_control/*" data/AndroidControl/
+
+# GUI-Odyssey: splits and annotations (screenshots are fetched on demand in step 3)
+huggingface-cli download OpenGVLab/GUI-Odyssey --repo-type dataset \
+    --include "splits/*" "annotations/*" --local-dir data/GUIOdyssey
 ```
 
-One 48 GB GPU, ~31 GiB, 6-8 hours. Output: LoRA adapter + `aux.pt` (transition head).
+AITZ: download `android_in_the_zoo` from the [CoAT repository](https://github.com/IMNearth/CoAT) and unzip it into `data/AITZ/`.
 
-<details>
-<summary>📦 <b>Data preparation</b></summary>
+```
+data/
+├── AndroidControl/               android_control-*-of-00020, splits.json, test_subsplits.json
+├── AITZ/android_in_the_zoo/      train/, test/
+└── GUIOdyssey/                   splits/, annotations/
+```
+
+Unpack AndroidControl into frames and per-step records (once, used by steps 2 and 3):
 
 ```bash
-# 1. episodes: 800 AndroidControl + 400 AITZ train episodes (CPU)
+pip install tensorflow
+python eval_offline/prepare_episodes.py androidcontrol-extract --data-root data
+```
+
+> AndroidControl element labels also need [`android_env`](https://github.com/google-deepmind/android_env), installed from source.
+
+## 🔥 2. Training
+
+**2.1 Training episodes**
+
+```bash
 python train/prepare_data.py episodes --bench androidcontrol --data-dir data/AndroidControl_processed \
-    --splits data/AndroidControl/splits.json --a11y-dir data/a11y_raw   # --tfrecords "<glob>" dumps the forests first
+    --splits data/AndroidControl/splits.json \
+    --tfrecords "data/AndroidControl/android_control-*-of-*" --a11y-dir data/a11y_raw
 python train/prepare_data.py episodes --bench aitz --data-dir data/AITZ/android_in_the_zoo
+```
 
-# 2. candidate pools: frozen agent, K = 3, under ground-truth and self history (self-history files need "_sh")
-python train/prepare_data.py candidates --episodes data/train/aitz_train.jsonl --history gt   --out-prefix data/train/aitz_gt_cands
-python train/prepare_data.py candidates --episodes data/train/aitz_train.jsonl --history self --out-prefix data/train/aitz_sh_cands
-#    androidcontrol: the same two commands plus --elements data/train/androidcontrol_train_elements.json
+**2.2 Candidate pools** — the frozen agent proposes K = 3 actions per step, under ground-truth and self history
 
-# 3. target latents z_t, z_{t+1}
+```bash
+python train/prepare_data.py candidates --history gt   --episodes data/train/androidcontrol_train.jsonl \
+    --elements data/train/androidcontrol_train_elements.json --out-prefix data/train/androidcontrol_gt_cands
+python train/prepare_data.py candidates --history self --episodes data/train/androidcontrol_train.jsonl \
+    --elements data/train/androidcontrol_train_elements.json --out-prefix data/train/androidcontrol_sh_cands
+python train/prepare_data.py candidates --history gt   --episodes data/train/aitz_train.jsonl --out-prefix data/train/aitz_gt_cands
+python train/prepare_data.py candidates --history self --episodes data/train/aitz_train.jsonl --out-prefix data/train/aitz_sh_cands
+```
+
+**2.3 Target latents** — frozen target encoder on every training screenshot
+
+```bash
 python train/prepare_data.py latents --data "data/train/*_train.jsonl" --out data/train/latents.pt
 ```
 
-</details>
+**2.4 Train**
+
+```bash
+python train/train.py --dry-run     # row counts only
+python train/train.py               # writes checkpoints/latent2world
+```
+
+> **Model**: Qwen3-VL-8B + LoRA. Input = screenshot, one blank image per candidate, scoring prompt (goal, last 6 own actions, K candidates).<br>
+> **h<sub>t</sub>**: last-layer hidden state at the final prompt token.<br>
+> **L<sub>action</sub>** = CE over the index tokens "0".."K-1" &nbsp;(Eq. 2); candidates are permuted and the target index moves with them.<br>
+> **L<sub>transition</sub>** = InfoNCE(TransitionHead(h<sub>t</sub>); positive z<sub>next</sub>; negatives z<sub>now</sub> and a FIFO bank) &nbsp;(Eq. 4)<br>
+> **L** = L<sub>action</sub> + λ · L<sub>transition</sub> &nbsp;(Eq. 5). The transition head is used in training only.
 
 <details>
 <summary>🧩 <b>How one training example is built</b></summary>
@@ -86,76 +103,87 @@ python train/prepare_data.py latents --data "data/train/*_train.jsonl" --out dat
 - Otherwise: agent order, target = position 0 (the agent's top candidate).
 - Transition loss only on steps with a next screen; the bank is updated after the loss.
 - The checkpoint with the best validation accuracy is kept.
+- Ablation: `python train/train.py --transition cosine --out checkpoints/cosine` (`cosine` or `none`).
 
 </details>
 
-## ⚡ Inference
+## 📊 3. Offline evaluation
 
-| step | what happens |
-|---|---|
-| 💡 **1. Propose** | the agent returns K candidates, best first, each with a confidence |
-| 🚦 **2. Gate** | keep the agent's top candidate if fewer than K candidates, the top one is terminal, exactly one reaches the threshold, or the top two are identical |
-| ⚖️ **3. Judge** | otherwise one forward pass picks the candidate |
+**3.1 Test episodes**
 
-```python
-from latent2world.gate import gate_open
-from latent2world.model import Judge
-
-judge = Judge(adapter="checkpoints/latent2world")
-is_open, _ = gate_open(actions, confidences, k=3, threshold=0.95)
-pick = judge.pick(screenshot, goal, candidate_texts, history) if is_open else 0
+```bash
+python eval_offline/prepare_episodes.py androidcontrol --data-root data --out-dir data/episodes
+python eval_offline/prepare_episodes.py aitz           --data-root data --out-dir data/episodes
+python eval_offline/prepare_episodes.py odyssey        --data-root data --out-dir data/episodes
 ```
 
-### 📊 Offline evaluation
-
-AndroidControl, AITZ and GUI-Odyssey, walked step by step with the agent's own action history.
+**3.2 Run** — `base` = the agent alone, `latent` = agent + gate + judge (uses `checkpoints/latent2world` from step 2)
 
 ```bash
 E=data/episodes
-python eval_offline/run_offline.py --eval $E/androidcontrol_test.jsonl --elements $E/elements.json --selector base   --out runs/ac_base
-python eval_offline/run_offline.py --eval $E/androidcontrol_test.jsonl --elements $E/elements.json --selector latent --out runs/ac_latent
+for S in base latent; do
+  python eval_offline/run_offline.py --selector $S --eval $E/androidcontrol_test.jsonl --elements $E/elements.json --out runs/ac_$S
+  python eval_offline/run_offline.py --selector $S --eval $E/aitz_test.jsonl           --elements $E/elements.json --out runs/aitz_$S
+  python eval_offline/run_offline.py --selector $S --eval $E/odyssey_test.jsonl        --out runs/odyssey_$S
+done
 ```
+
+Results: `runs/<name>_summary.json` (type, grounding, step success rate, gate-open share), `runs/<name>.jsonl` (one record per step).
+
+> **1. Propose**: the agent returns K candidates, best first, each with a confidence.<br>
+> **2. Gate**: the agent's top candidate is kept if there are fewer than K candidates, the top one is terminal, exactly one reaches the threshold, or the top two are identical.<br>
+> **3. Judge**: otherwise one forward pass picks the candidate.
+
+<details>
+<summary>⚙️ <b>Options</b></summary>
 
 | | |
 |---|---|
-| AITZ | `--eval $E/aitz_test.jsonl --elements $E/elements.json` |
-| GUI-Odyssey | `--eval $E/odyssey_test.jsonl` |
 | gate threshold | `--conf-hi 1.0` (default) |
+| another checkpoint | `--adapter <dir>` |
 | another agent | `--proposer-url http://127.0.0.1:8300/v1 --proposer-name <model>` (any OpenAI-compatible endpoint), plus `--proposer-key-env`, `--proposer-coord norm1000\|resized\|pixel`, `--proposer-reasoning` |
-| output | `runs/<name>.jsonl` (one record per step), `runs/<name>_summary.json` (type, grounding, step success rate, gate-open share) |
-
-<details>
-<summary>📦 <b>Episode preparation</b></summary>
-
-```bash
-python eval_offline/prepare_episodes.py androidcontrol-extract --data-root data     # needs tensorflow
-python eval_offline/prepare_episodes.py androidcontrol --data-root data --out-dir data/episodes
-python eval_offline/prepare_episodes.py aitz    --data-root data --out-dir data/episodes
-python eval_offline/prepare_episodes.py odyssey --data-root data --out-dir data/episodes
-```
+| quick check | `--limit-eps 8` |
 
 </details>
 
-### 📱 Online evaluation
+## 📱 4. Online evaluation
 
-AndroidWorld with the M3A agent. Needs an installed AndroidWorld tree and a set-up emulator (tested with the
-unmodified `android_world` tree of [Code2World](https://github.com/AMAP-ML/Code2World) at commit `f01a98f`).
+AndroidWorld with the M3A agent.
+
+**4.1 AndroidWorld** — install it and create the emulator as in the [AndroidWorld README](https://github.com/google-research/android_world#installation), then start the emulator
 
 ```bash
-export AW_ROOT=<AndroidWorld tree>
+emulator -avd AndroidWorldAvd -no-snapshot -grpc 8554
+```
 
-# agent: any OpenAI-compatible endpoint, here Qwen3-VL-8B on vLLM
+**4.2 Agent server** (terminal 2; any OpenAI-compatible endpoint works)
+
+```bash
+pip install vllm
 vllm serve Qwen/Qwen3-VL-8B-Instruct --port 8300 --served-model-name agent --max-model-len 16384 \
-  --limit-mm-per-prompt '{"image":4}' --mm-processor-kwargs '{"max_pixels":200704}'
+    --limit-mm-per-prompt '{"image":4}' --mm-processor-kwargs '{"max_pixels":200704}'
+```
+
+**4.3 Judge service** (terminal 3)
+
+```bash
+JUDGE_ADAPTER=checkpoints/latent2world python eval_online/judge_service.py
+```
+
+**4.4 Run** (terminal 4)
+
+```bash
+export AW_ROOT=<path to the AndroidWorld tree>
 export AW_LLM_BASE_URL=http://127.0.0.1:8300/v1/chat/completions AW_LLM_MODEL=agent
 
-# judge service (port 9900)
-JUDGE_ADAPTER=checkpoints/latent2world python eval_online/judge_service.py
-
-# base = M3A; latent = M3A + candidate suffix + gate + judge. Re-run to resume.
-PYTHONPATH=$AW_ROOT python eval_online/run_online.py --agent base   --checkpoint_dir results_online/base
+PYTHONPATH=$AW_ROOT python eval_online/run_online.py --agent base   --checkpoint_dir results_online/base --perform_emulator_setup
 PYTHONPATH=$AW_ROOT python eval_online/run_online.py --agent latent --checkpoint_dir results_online/latent
 ```
+
+> `--perform_emulator_setup` is needed only the first time. Each run prints the success rate by difficulty and skips finished tasks when restarted.
+
+<details>
+<summary>⚙️ <b>Variables</b></summary>
 
 | variable | default | meaning |
 |---|---|---|
@@ -164,6 +192,43 @@ PYTHONPATH=$AW_ROOT python eval_online/run_online.py --agent latent --checkpoint
 | `JUDGE_URL` | `http://127.0.0.1:9900/score` | judge service |
 | `AW_LLM_BASE_URL`, `AW_LLM_MODEL`, `AW_LLM_KEY_ENV` | required, required, unset | chat-completions URL, model name, name of the variable holding the API key |
 | `AW_LLM_REASONING`, `AW_LLM_MAX_TOKENS` | unset, 2048 | reasoning effort for reasoning models, reply cap |
+
+</details>
+
+## 🧩 Python API
+
+Gate and judge on one step:
+
+```python
+from PIL import Image
+from latent2world.gate import gate_open
+from latent2world.model import Judge
+
+screenshot = Image.open("screenshot.png").convert("RGB")
+goal = "Turn Wi-Fi off"
+history = ["open Settings"]                                   # the agent's previous actions
+actions = [{"action_type": "click", "x": 540, "y": 410},      # K candidates, best first
+           {"action_type": "click", "x": 540, "y": 980},
+           {"action_type": "scroll", "direction": "down"}]
+texts = ['click "Network & internet"', 'click "Connected devices"', "scroll down"]
+confidences = [0.5, 0.3, 0.2]
+
+judge = Judge(adapter="checkpoints/latent2world")
+is_open, reason = gate_open(actions, confidences, k=3, threshold=0.95)
+pick = judge.pick(screenshot, goal, texts, history) if is_open else 0
+print(reason, actions[pick])
+```
+
+The training-time model, continuing from the variables above:
+
+```python
+from latent2world.model import LatentWorldActionModel
+
+model = LatentWorldActionModel.from_pretrained(lora_r=16, with_transition_head=True)
+inputs = model.prepare(screenshot, goal, texts, history)
+h_t, action_logits = model(inputs, num_candidates=3)      # Eq. 1, 2
+z_hat = model.predict_next_latent(h_t)                    # Eq. 3, training only
+```
 
 ## 📚 Citation
 
