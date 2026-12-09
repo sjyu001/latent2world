@@ -8,41 +8,12 @@ A frozen GUI agent proposes K candidate actions.<br>
 When it is uncertain, a small judge scores all of them at once and the best one is executed.
 
 [![arXiv](https://img.shields.io/badge/arXiv-2610.14228-B31B1B?logo=arxiv&logoColor=white)](https://arxiv.org/abs/2610.14228)
-![Python](https://img.shields.io/badge/Python-3.11-3776AB?logo=python&logoColor=white)
-![PyTorch](https://img.shields.io/badge/PyTorch-2.6-EE4C2C?logo=pytorch&logoColor=white)
-![Transformers](https://img.shields.io/badge/Transformers-5.9-FFB000?logo=huggingface&logoColor=white)
-![PEFT](https://img.shields.io/badge/PEFT-0.19-7B61FF)
-![Backbone](https://img.shields.io/badge/Judge-Qwen3--VL--8B%20%2B%20LoRA-0B7285)
 
-[🧭 Overview](#-overview) · [🧠 Model](#-model) · [🔥 Training](#-training) · [⚡ Inference](#-inference) · [📊 Offline](#-offline-evaluation) · [📱 Online](#-online-evaluation) · [📚 Citation](#-citation) · [📬 Contact](#-contact)
+[🧠 Model](#-model) · [🔥 Training](#-training) · [⚡ Inference](#-inference) · [📊 Offline](#-offline-evaluation) · [📱 Online](#-online-evaluation) · [📚 Citation](#-citation) · [📬 Contact](#-contact)
 
 </div>
 
 ---
-
-## 🧭 Overview
-
-```mermaid
-flowchart LR
-    S["screenshot · goal · history"] --> A["frozen GUI agent"]
-    A -->|"K candidates + confidences"| G{"confidence gate"}
-    G -->|"closed: agent is decisive"| X["execute"]
-    G -->|"open: agent is uncertain"| J["judge<br/>one forward pass"]
-    J -->|"best candidate"| X
-```
-
-- 🎯 The judge is a LoRA-adapted Qwen3-VL-8B trained with an extra head that predicts the **latent of the next screen**.
-- 🚫 At inference **no future screen is generated**, in pixels or in latent space.
-
-| file | content | paper |
-|---|---|---|
-| [`latent2world/model.py`](latent2world/model.py) | model, scoring prompt, `Judge`, target encoder | Sec. 3.1, Eq. 1-3 |
-| [`latent2world/losses.py`](latent2world/losses.py) | action loss, memory bank, contrastive transition loss | Eq. 2, 4, 5 |
-| [`latent2world/gate.py`](latent2world/gate.py) | confidence gate | Algorithm 2 |
-| [`latent2world/action_schema.py`](latent2world/action_schema.py) | action space of the offline benchmarks | App. B.4 |
-| [`train/`](train) | training data, training loop | Algorithm 1 |
-| [`eval_offline/`](eval_offline) | AndroidControl, AITZ, GUI-Odyssey | Tables 1, 3 |
-| [`eval_online/`](eval_online) | AndroidWorld (M3A agent) | Table 2 |
 
 🛠️ Install
 
@@ -51,18 +22,6 @@ pip install -r requirements.txt
 ```
 
 ## 🧠 Model
-
-```mermaid
-flowchart LR
-    I["screenshot<br/>K blank placeholders<br/>prompt: goal, history, K candidates"] --> B["Qwen3-VL-8B + LoRA"]
-    B --> H(["h_t"])
-    H --> AH["latent action head"]
-    AH --> LA["L_action<br/>cross-entropy over K"]
-    H -.-> TH["transition head<br/>training only"]
-    TH -.-> LT["L_transition<br/>InfoNCE"]
-    N["next screenshot"] -.-> TE["frozen target encoder"]
-    TE -.->|"z_next positive, z_now and bank negative"| LT
-```
 
 ```python
 from latent2world.model import LatentWorldActionModel
