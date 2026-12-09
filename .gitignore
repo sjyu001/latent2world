@@ -1,4 +1,19 @@
+# secrets
 .*_key
 *.key
 *.env
+# python
 __pycache__/
+*.pyc
+# data, checkpoints and run outputs
+data/
+outputs/
+runs/
+results/
+*.pt
+*.safetensors
+*.jsonl
+*.log
+checkpoints/
+models/
+results_online/

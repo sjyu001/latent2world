@@ -1,0 +1,8 @@
+# Versions used for the paper (Python 3.11)
+torch==2.6.0            # CUDA 12.4 build
+transformers==5.9.0
+peft==0.19.1
+pillow
+numpy
+requests
+# optional: tensorflow (AndroidControl TFRecords), vllm (serving an agent), AndroidWorld (online evaluation)
